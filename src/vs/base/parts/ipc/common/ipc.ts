@@ -303,7 +303,11 @@ export function deserialize(reader: IReader): any {
 		case DataType.Undefined: return undefined;
 		case DataType.String: return reader.read(readIntVQL(reader)).toString();
 		case DataType.Buffer: return reader.read(readIntVQL(reader)).buffer;
-		case DataType.VSBuffer: return reader.read(readIntVQL(reader));
+		case DataType.VSBuffer: {
+			// return a transfer-safe copy, since return value might be transferred, but
+			// reader.buffer might be accessed again.
+			return reader.read(readIntVQL(reader)).transferSafeCopy();
+		}
 		case DataType.Array: {
 			const length = readIntVQL(reader);
 			const result: any[] = [];
