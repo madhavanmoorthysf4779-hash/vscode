@@ -2430,7 +2430,15 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 			if (e.currentSessionResource && this._currentSessionType && newSessionType !== this._currentSessionType) {
 				logChangesToStateModel(this._inputModel, `[CVVM].1 onDidChangeViewModel -> session change: ${this._currentSessionType} -> ${newSessionType} in ${this._currentSessionKey}, ${e.currentSessionResource.toString()}`, undefined, this._inputModel?.state.get(), this.logService);
 				this._currentSessionType = newSessionType;
-				this.initSelectedModel();
+				// Only fall back to the per-type global preference when the loaded session
+				// does not already carry its own model selection. If it does (from
+				// storedMetadata or history-derived initialData), let _syncFromModel apply
+				// that session-owned value instead of clobbering it with the application-
+				// scoped "last picker choice".
+				const sessionHasSelectedModel = !!this._inputModel?.state.get()?.selectedModel;
+				if (!sessionHasSelectedModel) {
+					this.initSelectedModel();
+				}
 				this.checkModelInSessionPool();
 				this.checkModeInSessionPool();
 				this._notificationWidget.value?.rerender();
