@@ -9,6 +9,7 @@ import { encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { CancellationError } from '../../../../base/common/errors.js';
 import { Disposable, IReference, toDisposable } from '../../../../base/common/lifecycle.js';
+import { getMediaMime } from '../../../../base/common/mime.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isAbsolute, join } from '../../../../base/common/path.js';
 import { extUriBiasedIgnorePathCase, normalizePath } from '../../../../base/common/resources.js';
@@ -57,6 +58,15 @@ type CopilotSdkAttachment = Required<MessageOptions>['attachments'][number];
 
 const COPILOT_HOME_DIRECTORY = '.copilot';
 const SESSION_STATE_DIRECTORY = join(COPILOT_HOME_DIRECTORY, 'session-state');
+
+/**
+ * Defensive cap on the raw byte size of an inline `blob` image attachment. Anything larger falls back to a `file`
+ * reference so we don't inflate a multi-MB file into a base64-bloated JSON-RPC frame. The chat composer's image picker
+ * already runs `resizeImage` (capping at 2048×2048) before producing image variable attachments, so this cap only ever
+ * trips for non-image-variable paths — most commonly a workspace image file attached via `#file:huge.png`, where no
+ * upstream resize runs.
+ */
+const INLINE_IMAGE_BLOB_MAX_BYTES = 5 * 1024 * 1024;
 
 /**
  * Display labels and descriptions for the SDK's `exit_plan_mode` action ids.
@@ -824,6 +834,15 @@ export class CopilotAgentSession extends Disposable {
 	 * {@link MessageAttachmentBase.displayKind} advisory hint controls
 	 * which one). Embedded resources (e.g. inline image bytes) map to the
 	 * SDK's `blob` variant.
+	 *
+	 * Any Resource attachment carrying a {@link TextSelection} (e.g. `displayKind === 'selection'` or `'symbol'`) is
+	 * mapped to the SDK's `selection` variant so the range survives the round-trip — keying off the `selection` field
+	 * rather than just `displayKind` avoids symbol attachments degrading to a plain file reference (#315193).
+	 *
+	 * Image resource attachments are also forwarded as `blob` variants so the SDK gets an explicit MIME type and can
+	 * route them to the model's native vision channel — the SDK's `file` variant carries no MIME info, so vision-capable
+	 * models would otherwise fall back to a tool-call view path and effectively miss the image (#320516).
+	 *
 	 * Simple attachments with a model representation map to `text/plain`
 	 * blob attachments.
 	 *
@@ -853,7 +872,7 @@ export class CopilotAgentSession extends Disposable {
 		const uri = URI.parse(attachment.uri);
 		const path = uri.scheme === 'file' ? uri.fsPath : uri.toString();
 		const displayName = attachment.label ?? path;
-		if (attachment.displayKind === 'selection' && attachment.selection) {
+		if (attachment.selection) {
 			try {
 				const text = await this._readSelectedText(uri, attachment.selection.range);
 				return { type: 'selection' as const, filePath: path, displayName, text, selection: attachment.selection.range };
@@ -865,8 +884,69 @@ export class CopilotAgentSession extends Disposable {
 		if (attachment.displayKind === 'selection') {
 			return { type: 'file' as const, path, displayName };
 		}
+		if (attachment.displayKind !== 'directory') {
+			const mimeType = this._getImageMimeType(attachment.displayKind, uri.path);
+			if (mimeType) {
+				const blob = await this._tryReadAsBlob(uri, mimeType, displayName);
+				if (blob) {
+					return blob;
+				}
+			}
+		}
 		const type = attachment.displayKind === 'directory' ? 'directory' : 'file';
 		return { type, path, displayName };
+	}
+
+	/**
+	 * Returns an image MIME type when the attachment is known (or can be detected from its path) to be an image. Returns
+	 * `undefined` otherwise, so non-image attachments keep the reference-style `file` path through the SDK.
+	 */
+	private _getImageMimeType(displayKind: string | undefined, path: string): string | undefined {
+		const mime = getMediaMime(path);
+		if (mime?.startsWith('image/')) {
+			return mime;
+		}
+		// Honor the protocol's advisory `'image'` hint even when the path has no extension we recognize — fall back to
+		// PNG so the SDK still routes through the vision channel rather than dropping it on the `file` path with no MIME.
+		if (displayKind === 'image') {
+			return 'image/png';
+		}
+		return undefined;
+	}
+
+	/**
+	 * Reads the attachment bytes from `uri` and wraps them as a `blob` SDK attachment. Returns `undefined` on read
+	 * failure (or when the attachment exceeds {@link INLINE_IMAGE_BLOB_MAX_BYTES}) so the caller can fall back to a
+	 * `file` reference attachment.
+	 *
+	 * The cap is a defense for paths where no upstream resize runs — most notably a workspace image file attached as
+	 * `#file:huge.png`, which arrives as a `Resource` with `displayKind: 'document'` and bypasses the chat composer's
+	 * `resizeImage` step. The image-variable path already caps at 2048×2048 well below this limit, so this only trips
+	 * on outliers.
+	 */
+	private async _tryReadAsBlob(uri: URI, mimeType: string, displayName: string): Promise<CopilotSdkAttachment | undefined> {
+		try {
+			try {
+				const stat = await this._fileService.stat(uri);
+				if (stat.size > INLINE_IMAGE_BLOB_MAX_BYTES) {
+					this._logService.warn(`[Copilot:${this.sessionId}] Image attachment ${uri.toString()} is ${stat.size} bytes (cap ${INLINE_IMAGE_BLOB_MAX_BYTES}); falling back to file reference.`);
+					return undefined;
+				}
+			} catch {
+				// Stat failure (e.g. provider doesn't support stat): fall through to read. The read either succeeds with
+				// acceptable bytes or fails and we surface that via the outer catch.
+			}
+			const contents = await this._fileService.readFile(uri);
+			return {
+				type: 'blob' as const,
+				data: encodeBase64(contents.value),
+				mimeType,
+				displayName,
+			};
+		} catch (err) {
+			this._logService.warn(`[Copilot:${this.sessionId}] Failed to read image attachment ${uri.toString()} as blob; falling back to file reference: ${err}`);
+			return undefined;
+		}
 	}
 
 	private async _readSelectedText(uri: URI, range: { readonly start: { readonly line: number; readonly character: number }; readonly end: { readonly line: number; readonly character: number } }): Promise<string> {
